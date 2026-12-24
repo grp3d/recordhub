@@ -1,0 +1,34 @@
+# Servers for the integration tests. See README "Development".
+# `docker compose up -d --wait` returns once Postgres and RabbitMQ accept connections
+# (the NATS image has no shell for a healthcheck, and starts at once).
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: recordhub
+      POSTGRES_PASSWORD: recordhub
+      POSTGRES_DB: recordhub
+    # Host port 55432 by default, so it doesn't clash with a local Postgres on 5432.
+    ports: ["${RECORDHUB_POSTGRES_PORT:-55432}:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "recordhub", "-d", "recordhub"]
+      interval: 2s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports: ["5672:5672", "15672:15672"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 2s
+      retries: 30
+
+  nats:
+    image: nats:2.10
+    ports: ["4222:4222"]
+
+  # A second NATS server that requires a login, for the credential tests.
+  nats-auth:
+    image: nats:2.10
+    command: ["--user", "recordhub", "--pass", "recordhub"]
+    ports: ["4223:4222"]

@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Throwaway credentials of the servers in docker-compose.yml; nothing here is secret.
+env:
+  RECORDHUB_TEST_POSTGRES_URL: postgresql+asyncpg://recordhub:recordhub@localhost:55432/recordhub
+  RECORDHUB_TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672/
+  RECORDHUB_TEST_NATS_URL: nats://localhost:4222
+  RECORDHUB_TEST_NATS_AUTH_URL: nats://localhost:4223
+  RECORDHUB_TEST_RABBITMQ_CONTAINER: recordhub-rabbitmq-1
+  RECORDHUB_TEST_NATS_CONTAINER: recordhub-nats-1
+  RECORDHUB_TEST_NO_SKIPS: "1"
+
+jobs:
+  lint:
+    name: lint and types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync --all-extras
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy --strict src examples tests scripts
+
+  test:
+    name: tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Start PostgreSQL, RabbitMQ and NATS
+        run: docker compose -p recordhub up -d --wait
+      - run: uv sync --all-extras --python ${{ matrix.python }}
+      - run: uv run pytest -ra
+      - name: Server logs
+        if: failure()
+        run: docker compose -p recordhub logs
+
+  test-lowest:
+    name: tests (oldest allowed dependencies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+      - name: Start PostgreSQL, RabbitMQ and NATS
+        run: docker compose -p recordhub up -d --wait
+      - run: uv sync --all-extras --python 3.11 --resolution lowest-direct
+      - run: uv pip list
+      - run: uv run --no-sync pytest -ra
+      - name: Server logs
+        if: failure()
+        run: docker compose -p recordhub logs
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - run: uv run --no-project python scripts/check_dist.py dist
+      - run: bash scripts/smoke_install.sh dist
