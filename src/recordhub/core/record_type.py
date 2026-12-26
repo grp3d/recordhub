@@ -305,8 +305,11 @@ class RecordType(Generic[DataT]):
         """Called after the record is marked deleted, still inside the transaction."""
 
     async def on_committed(self, event: ChangeEvent[DataT]) -> None:
-        """Called once per change event after the transaction commits and the event is published.
+        """Called once per change event after the transaction commits.
 
         For side effects outside the database (notifications, metrics). The
         change is already committed, so exceptions here are logged, not raised.
+        The event reaches subscribers separately, through the outbox relay
+        (possibly in another service instance), and may not have been published
+        yet when this runs.
         """

@@ -146,7 +146,7 @@ work: raising any exception refuses the change and rolls back everything. Raise
 | `after_update(previous, record, ctx)` | After the new version is stored | Keep related records in step. |
 | `before_delete(current, ctx)` | Before the record is marked deleted | Refuse deletes. |
 | `after_delete(previous, record, ctx)` | After the record is marked deleted | Clean up related records. |
-| `on_committed(event)` | After commit and publish, once per change event | Side effects outside the database. Errors are only logged. |
+| `on_committed(event)` | After the transaction commits, once per change event. The event reaches subscribers separately, through the outbox relay, and may not have been published yet. | Side effects outside the database. Errors are only logged. |
 
 **Custom operations.** Decorate an `async def method(self, params, ctx)` with
 `@operation(params=Model, result=Type)`. It runs as its own unit of work and is
@@ -401,13 +401,17 @@ How feeds behave:
   makes duplicate or out-of-order deliveries harmless.
 * A record that is deleted, or moves to other key values, leaves `feed.records`,
   and you still receive its event.
-* After the transport reconnects, the feed reloads the snapshot in the background
-  and yields events for anything that changed meanwhile: the latest version of
-  each changed record, once. If the service isn't reachable yet, the feed keeps
-  retrying with backoff (first retry within half a second, then up to every 30
-  seconds), logging each failure at WARNING, until the reload succeeds or the feed
-  is closed. Live events keep arriving meanwhile. `feed.resync()` does a single
-  reload on demand, and raises if it fails.
+* After the transport reconnects, including while the feed is opening, the feed
+  reloads the snapshot in the background and yields events for anything that
+  changed meanwhile: the latest version of each changed record, once. These come
+  in order after the events received before the reload, and are judged against
+  `feed.records` when you reach them, so the result is exact however far behind
+  your code is: `created` for a record the feed doesn't hold, `updated` for one it
+  holds, `deleted` for a deleted record. If the service isn't reachable yet, the
+  feed keeps retrying with backoff (first retry within half a second, then up to
+  every 30 seconds), logging each failure at WARNING, until the reload succeeds or
+  the feed is closed. Live events keep arriving meanwhile. `feed.resync()` does a
+  single reload on demand, and raises if it fails.
 * A feed is single-use. Opening it twice, or again after `close()`, raises
   `RuntimeError`; create a new one with `watch()`.
 
@@ -567,13 +571,13 @@ instead, pass `create_tables=False` and point Alembic at `storage.metadata`.
 
 ## Status
 
-Version 0.1.0. Verified against live servers (Postgres 16, RabbitMQ 3.13, NATS 2.10)
-on 2026-12-22, on Python 3.11, 3.13 and 3.14, and with the oldest dependency versions
-`pyproject.toml` allows; CI runs the same suite on 3.11 to 3.14:
+Version 0.1.1. Verified against live servers (Postgres 16, RabbitMQ 3.13, NATS 2.10)
+on 2026-12-26 with Python 3.13; CI runs the same suite on 3.11 to 3.14 and with the
+oldest dependency versions `pyproject.toml` allows:
 
 | Component | Tested |
 |---|---|
-| Core, engine, service, client, feeds | Full suite against every backend combination, including feed misuse, idempotent retries and outbox delivery. Feed recovery, startup cleanup and outbox failure handling (hub down, repeated publish, too-large events) in memory |
+| Core, engine, service, client, feeds | Full suite against every backend combination, including feed misuse, idempotent retries, outbox delivery, feed recovery with a lagging consumer and reconnects while a feed opens. Feed recovery with the service down, a randomized recovery check (500 seeded sequences), startup cleanup and outbox failure handling (hub down, repeated publish, too-large events) in memory |
 | Outbox and idempotency storage | Contract tests on `MemoryStorage` and `PostgresStorage`. Two service instances on one database: per-record order, leader takeover, concurrent retries across instances |
 | `PostgresStorage` | End-to-end suite with the in-memory hub, RabbitMQ and NATS. Error mapping with real driver errors: every mapped SQLSTATE, a real deadlock, a connection killed mid-transaction, and an unreachable database |
 | `RabbitMQTransport` | End-to-end suite, including `NoResponderError`; broker restarts with an open feed, including the client reconnecting before the service; startup failure closes the connection |

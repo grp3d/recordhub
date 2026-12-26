@@ -7,6 +7,29 @@ compatibility, and every break is listed.
 
 ## Unreleased
 
+## [0.1.1] - 2026-12-26
+
+### Fixed
+
+- **Feeds recover exactly when the application lags behind.** After a reconnect,
+  a feed compared the reloaded records with the events it had already yielded,
+  ignoring events still waiting to be read. A record created and then deleted, or
+  moved to other key values, while the hub was disconnected could stay in
+  `feed.records` for good, and a record updated meanwhile could arrive as a second
+  `created` event. The reload is now compared with the feed's records when
+  iteration reaches it, so the result is exact and change kinds are right.
+- **A reconnect while a feed is opening is no longer missed.** The feed now listens
+  for reconnects before it subscribes, and recovers once open if the hub reconnected
+  meanwhile.
+- **`on_committed` documentation.** It runs after the transaction commits; the event
+  reaches subscribers separately, through the outbox relay, and may not have been
+  published yet. The README and the docstring said "after commit and publish".
+  Behaviour is unchanged.
+
+A record that left a feed's filter and can no longer be fetched at all is now
+removed from `feed.records` without an event (0.1.0 kept it). Records are never
+removed from storage, so this should not occur in practice.
+
 ## [0.1.0] - 2026-12-24
 
 First release: versioned records owned by a service, stored in PostgreSQL and

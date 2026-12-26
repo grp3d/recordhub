@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import logging
 import random
+from collections import Counter, deque
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Self
 from uuid import UUID
@@ -22,6 +24,19 @@ if TYPE_CHECKING:
 log = logging.getLogger("recordhub.feed")
 
 _CLOSED = object()
+
+
+@dataclass(frozen=True)
+class _Reconcile:
+    """A reloaded snapshot, queued so it is compared with the view when the consumer reaches it.
+
+    ``records`` holds the snapshot plus the current version of every record that might
+    have left the filter; ``gone`` holds ids that could not be fetched at all.
+    """
+
+    records: tuple[Record[Any], ...]
+    gone: frozenset[UUID]
+
 
 FeedState = Literal["new", "open", "closed"]
 
@@ -39,12 +54,18 @@ class Feed(Generic[DataT]):
       is removed from ``records`` and its event is still yielded;
     * events for records that never matched are skipped.
 
-    When the transport reconnects, the feed reloads the snapshot in the
-    background and yields synthetic events for whatever changed while it was
-    disconnected. If the service isn't reachable yet, it keeps retrying with
-    backoff (first retry within half a second, capped at 30 seconds), logging
-    each failure, until the reload succeeds or the feed is closed. Call
-    ``resync()`` for a single reload on demand.
+    When the transport reconnects, including while the feed is opening, the
+    feed reloads the snapshot in the background and yields synthetic events for
+    whatever changed while it was disconnected. The reload is compared with the
+    feed's records when iteration reaches it, after every event received before
+    it, so the result is exact however far behind the consumer is: afterwards
+    ``records`` holds exactly the matching records, each at its latest version.
+    Synthetic events are ``created`` for a record the feed doesn't hold,
+    ``updated`` for one it holds and ``deleted`` for a deleted record. If the
+    service isn't reachable yet, the feed keeps retrying with backoff (first
+    retry within half a second, capped at 30 seconds), logging each failure,
+    until the reload succeeds or the feed is closed. Call ``resync()`` for a
+    single reload on demand.
 
     A feed is single-use: open it once (or use ``async with``); after
     ``close()``, create a new one with ``client.watch()``.
@@ -76,6 +97,11 @@ class Feed(Generic[DataT]):
         self._state: FeedState = "new"
         self._recovery_task: asyncio.Task[None] | None = None
         self._resync_needed = False
+        self._reconnected_while_opening = False
+        # Synthetic events from a reached reconcile marker, yielded before the queue.
+        self._pending: deque[ChangeEvent[DataT]] = deque()
+        # Events queued and not yet consumed, per record id.
+        self._queued_ids: Counter[UUID] = Counter()
 
     @property
     def records(self) -> Mapping[UUID, Record[DataT]]:
@@ -95,18 +121,27 @@ class Feed(Generic[DataT]):
             raise RuntimeError("feed is closed; create a new feed with client.watch()")
         transport = self._client.transport
         pattern = change_pattern(self._client.prefix, self._record_type.name, self._pattern)
-        self._subscription = await transport.subscribe(pattern, self._on_message)
+        # Listen before subscribing, so a reconnect at any point while opening is seen.
+        self._reconnected_while_opening = False
+        transport.add_reconnect_listener(self._on_reconnect)
         try:
+            self._subscription = await transport.subscribe(pattern, self._on_message)
             snapshot = await self._client.query(include_deleted=self._include_deleted, **self._keys)
         except BaseException:
-            await self._subscription.cancel()
-            self._subscription = None
+            transport.remove_reconnect_listener(self._on_reconnect)
+            self._reconnected_while_opening = False
+            if self._subscription is not None:
+                await self._subscription.cancel()
+                self._subscription = None
             raise
         for record in snapshot:
             self._records[record.id] = record
             self._versions[record.id] = record.version
-        transport.add_reconnect_listener(self._on_reconnect)
         self._state = "open"
+        if self._reconnected_while_opening:
+            # Messages may have been lost after subscribing; the snapshot may predate them.
+            self._reconnected_while_opening = False
+            self._schedule_recovery()
 
     async def close(self) -> None:
         if self._state != "open":
@@ -142,6 +177,7 @@ class Feed(Generic[DataT]):
         except Exception:
             log.exception("dropping an undecodable change event")
             return
+        self._queued_ids[event.record.id] += 1
         self._queue.put_nowait(event)
 
     def __aiter__(self) -> Self:
@@ -149,11 +185,29 @@ class Feed(Generic[DataT]):
 
     async def __anext__(self) -> ChangeEvent[DataT]:
         while True:
+            if self._pending:
+                synthetic = self._pending.popleft()
+                if self._apply(synthetic):
+                    return synthetic
+                continue
+            # The only await. Everything after it runs without yielding, so a
+            # cancelled next(timeout=...) can't lose a marker or its events.
             item = await self._queue.get()
             if item is _CLOSED:
                 raise StopAsyncIteration
+            if isinstance(item, _Reconcile):
+                self._reconcile(item)
+                continue
+            self._dequeued(item.record.id)
             if self._apply(item):
                 return item  # type: ignore[no-any-return]
+
+    def _dequeued(self, record_id: UUID) -> None:
+        count = self._queued_ids[record_id] - 1
+        if count > 0:
+            self._queued_ids[record_id] = count
+        else:
+            self._queued_ids.pop(record_id, None)
 
     async def next(self, timeout: float | None = None) -> ChangeEvent[DataT]:
         """The next event, waiting at most ``timeout`` seconds (``TimeoutError`` after)."""
@@ -176,8 +230,12 @@ class Feed(Generic[DataT]):
 
     async def _on_reconnect(self) -> None:
         """Reconnect listener: schedule a resync and return at once."""
-        if self._state != "open":
-            return
+        if self._state == "new":
+            self._reconnected_while_opening = True  # open() is running; it schedules
+        elif self._state == "open":
+            self._schedule_recovery()
+
+    def _schedule_recovery(self) -> None:
         self._resync_needed = True
         if self._recovery_task is None or self._recovery_task.done():
             self._recovery_task = asyncio.create_task(self._recover())
@@ -211,30 +269,52 @@ class Feed(Generic[DataT]):
                 await asyncio.sleep(delay)
 
     async def resync(self) -> None:
-        """Reload the snapshot once and queue events for anything that changed meanwhile.
+        """Reload the snapshot once and queue it behind the events already received.
 
-        Raises if the reload fails. Recovery after a reconnect retries automatically;
-        call this only to force a reload.
+        Its synthetic events are yielded when iteration reaches it. Raises if the
+        reload fails. Recovery after a reconnect retries automatically; call this
+        only to force a reload.
         """
         if self._state != "open":
             return
         snapshot = await self._client.query(include_deleted=self._include_deleted, **self._keys)
         if self._state != "open":
             return  # closed while the snapshot was loading
-        seen = set()
-        for record in snapshot:
-            seen.add(record.id)
+        seen = {record.id for record in snapshot}
+        fetched: dict[UUID, Record[DataT]] = {}
+        gone: set[UUID] = set()
+        while True:
+            # Records the view holds, or will hold once everything queued before this
+            # marker is consumed, but that are missing from the snapshot. Re-checked
+            # after each round of fetches: events may arrive while fetching.
+            candidates = self._may_hold() - seen - fetched.keys() - gone
+            if not candidates:
+                break
+            for record_id in candidates:
+                try:
+                    fetched[record_id] = await self._client.get(record_id)
+                except NotFoundError:
+                    gone.add(record_id)
+                if self._state != "open":
+                    return
+        # No await since the last check, so nothing can be queued ahead of the marker unseen.
+        marker = _Reconcile(tuple(snapshot) + tuple(fetched.values()), frozenset(gone))
+        for record in marker.records:
+            self._queued_ids[record.id] += 1
+        self._queue.put_nowait(marker)
+
+    def _may_hold(self) -> set[UUID]:
+        """Ids the view holds or may hold once queued items and pending events are consumed."""
+        return set(self._records) | set(self._queued_ids) | {e.record.id for e in self._pending}
+
+    def _reconcile(self, marker: _Reconcile) -> None:
+        """Turn a reached marker into synthetic events, judged against the view now."""
+        for record in marker.records:
+            self._dequeued(record.id)
             if record.version > self._versions.get(record.id, 0):
-                self._queue.put_nowait(self._synthetic(record))
-        for record_id in set(self._records) - seen:
-            # Gone from the snapshot: deleted or moved to other key values.
-            try:
-                record = await self._client.get(record_id)
-            except NotFoundError:
-                continue
-            if self._state != "open":
-                return
-            self._queue.put_nowait(self._synthetic(record))
+                self._pending.append(self._synthetic(record))
+        for record_id in marker.gone:
+            self._records.pop(record_id, None)
 
     def _synthetic(self, record: Record[DataT]) -> ChangeEvent[DataT]:
         if record.status == Status.DELETED:

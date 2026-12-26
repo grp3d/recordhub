@@ -1,6 +1,6 @@
 [project]
 name = "recordhub"
-version = "0.1.0"
+version = "0.1.1"
 description = "Async Python library for versioned, service-owned records: every change is saved to a pluggable data store and delivered to live, key-filtered feeds over a messaging hub."
 readme = "README.md"
 requires-python = ">=3.11"
