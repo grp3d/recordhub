@@ -9,10 +9,16 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from recordhub.core.channels import Pattern, Topic
-from recordhub.errors import MessageTooLargeError, NoResponderError, RequestTimeoutError
+from recordhub.errors import (
+    MessageTooLargeError,
+    NoResponderError,
+    RequestTimeoutError,
+    TransportError,
+)
 from recordhub.transport.base import (
     MessageHandler,
     RequestHandler,
@@ -25,13 +31,18 @@ log = logging.getLogger("recordhub.transport.memory")
 
 
 class _Sub(Subscription):
-    def __init__(self, on_cancel: Callable[[], None]) -> None:
+    def __init__(self, on_cancel: Callable[[], None], owner: list[Subscription]) -> None:
         self._on_cancel: Callable[[], None] | None = on_cancel
+        self._owner = owner
+        owner.append(self)
 
     async def cancel(self) -> None:
         if self._on_cancel is not None:
             self._on_cancel()
             self._on_cancel = None
+            # Forget the handle too, so opening and closing feeds doesn't grow the list.
+            if self in self._owner:
+                self._owner.remove(self)
 
 
 class _Subscriber:
@@ -59,12 +70,25 @@ class MemoryBroker:
         self.subscribers: list[_Subscriber] = []
         self.transports: list[MemoryTransport] = []
         self._round_robin = itertools.count()
+        self._handlers: set[asyncio.Future[bytes]] = set()
 
     def pick_server(self, channel: Topic) -> RequestHandler | None:
         handlers = self.servers.get(channel)
         if not handlers:
             return None
         return handlers[next(self._round_robin) % len(handlers)]
+
+    def run_handler(self, call: Awaitable[bytes]) -> asyncio.Future[bytes]:
+        """Run a request handler as the serving side would, kept referenced until done."""
+        task = asyncio.ensure_future(call)
+        self._handlers.add(task)
+        task.add_done_callback(self._handler_done)
+        return task
+
+    def _handler_done(self, task: asyncio.Future[bytes]) -> None:
+        self._handlers.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.error("request handler failed", exc_info=task.exception())
 
     async def simulate_reconnect(self) -> None:
         """Fire every transport's reconnect listeners, as if the hub connection dropped."""
@@ -77,6 +101,10 @@ class MemoryTransport(Transport):
 
     ``max_payload`` makes ``publish`` and ``request`` refuse larger messages with
     ``MessageTooLargeError``, as a real hub would.
+
+    As on a real hub, a request's handler runs on the serving side: if the caller
+    stops waiting (a timeout, cancellation or ``close()``), the handler still runs
+    to completion, so a write whose caller gave up may still be saved.
     """
 
     def __init__(
@@ -87,9 +115,15 @@ class MemoryTransport(Transport):
         self.max_payload = max_payload
         self._subscriptions: list[Subscription] = []
         self._connected = False
+        # Requests waiting for a reply; closing the transport ends them.
+        self._waiting: set[asyncio.Future[None]] = set()
 
     def describe(self) -> str:
         return f"memory {self.broker.name}" if self.broker.name else "memory"
+
+    @property
+    def max_message_size(self) -> int | None:
+        return self.max_payload
 
     async def connect(self) -> None:
         if not self._connected:
@@ -97,6 +131,9 @@ class MemoryTransport(Transport):
             self.broker.transports.append(self)
 
     async def close(self) -> None:
+        for waiter in list(self._waiting):
+            if not waiter.done():
+                waiter.set_result(None)
         for sub in list(self._subscriptions):
             await sub.cancel()
         self._subscriptions.clear()
@@ -112,9 +149,7 @@ class MemoryTransport(Transport):
             if handler in handlers:
                 handlers.remove(handler)
 
-        sub = _Sub(remove)
-        self._subscriptions.append(sub)
-        return sub
+        return _Sub(remove, self._subscriptions)
 
     def _check_size(self, payload: bytes) -> None:
         if self.max_payload is not None and len(payload) > self.max_payload:
@@ -127,12 +162,23 @@ class MemoryTransport(Transport):
         handler = self.broker.pick_server(channel)
         if handler is None:
             raise NoResponderError(f"no service is serving {'.'.join(channel)}")
+        # The handler runs on the service's side: it finishes even if this caller
+        # stops waiting (timeout, close, cancellation), as with a real hub.
+        call = self.broker.run_handler(handler(payload))
+        closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiting.add(closed)
         try:
-            return await asyncio.wait_for(handler(payload), timeout)
-        except TimeoutError:
-            raise RequestTimeoutError(
-                f"no reply on {'.'.join(channel)} within {timeout}s"
-            ) from None
+            waiting: set[asyncio.Future[Any]] = {call, closed}
+            done, _ = await asyncio.wait(
+                waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            self._waiting.discard(closed)
+        if call in done:
+            return call.result()
+        if closed in done:
+            raise TransportError("transport closed")
+        raise RequestTimeoutError(f"no reply on {'.'.join(channel)} within {timeout}s")
 
     async def publish(self, topic: Topic, payload: bytes) -> None:
         self._check_size(payload)
@@ -149,6 +195,4 @@ class MemoryTransport(Transport):
                 self.broker.subscribers.remove(subscriber)
             subscriber.task.cancel()
 
-        sub = _Sub(remove)
-        self._subscriptions.append(sub)
-        return sub
+        return _Sub(remove, self._subscriptions)

@@ -7,7 +7,38 @@ compatibility, and every break is listed.
 
 ## Unreleased
 
-## [0.1.1] - 2026-12-26
+## [0.2.0] - 2026-12-26
+
+0.1.1 was published briefly and withdrawn (its fix for feeds that lag behind was
+incomplete); its fixes, completed, are included here.
+
+### Changed
+
+- **Changes too large for the hub are refused before they are saved.** Every hub
+  limits the size of a message, and that limit applies to replies as well as
+  events. A write whose change event would exceed it was saved, then its event was
+  dropped: connected feeds kept showing the old version, and the record could no
+  longer be read over the hub (on NATS the reader timed out; on RabbitMQ the
+  oversized reply made the broker close the service's channel). Such writes now
+  fail with `MessageTooLargeError` and nothing is saved, including the other
+  changes of a custom operation and its idempotency outcome. This only affects
+  writes that could not have been delivered or read back.
+- **Replies too large for the hub fail at once.** The service sends a
+  `message_too_large` error instead of an oversized reply, so the caller gets
+  `MessageTooLargeError` immediately and the service's connection is unaffected.
+
+### Added
+
+- `Transport.max_message_size`: the hub's limit as each transport knows it (RabbitMQ's
+  `max_message_size` option, NATS's server `max_payload`, the memory hub's
+  `max_payload`), `None` when unknown. Custom transports keep working unchanged.
+- `RecordEngine.max_event_size`, set by the service when it starts.
+- `RecordHubService(on_event_dropped=...)` and `DroppedEvent`: a callback for each
+  event the hub still refuses when it is published (its real limit lower than the
+  transport reports). Each destination is tried; the callback is called once per
+  event; an exception it raises is logged.
+- `recordhub.transport.base.complete_setup`, for transports: finishes and undoes a
+  `serve`/`subscribe` setup whose caller was cancelled.
 
 ### Fixed
 
@@ -25,6 +56,21 @@ compatibility, and every break is listed.
   reaches subscribers separately, through the outbox relay, and may not have been
   published yet. The README and the docstring said "after commit and publish".
   Behaviour is unchanged.
+- **Cancelling a feed's `open()` or a service's `start()` part-way leaves nothing
+  behind.** On RabbitMQ and NATS a cancelled subscription setup could leave a live
+  subscription the caller never received (on RabbitMQ also a broken channel, with
+  a raw `aiormq` error); a cancelled RabbitMQ connect left an orphaned connection.
+- **Closing a client ends its waiting requests at once** with `TransportError`, on
+  NATS (they waited out their timeout) and on the memory hub (they waited for the
+  handler). Other NATS request errors now surface as `TransportError`.
+- **Memory hub:** cancelled subscriptions no longer accumulate until the transport
+  closes. A request whose caller times out or is cancelled no longer cancels the
+  service's handler: it runs to completion, as on a real hub, so a write whose
+  caller gave up may still be saved (behaviour change, for tests that relied on
+  the old cancellation).
+- **Documentation:** with RabbitMQ, a request sent to a service that is stopping
+  waits for the full timeout (`RequestTimeoutError`) rather than failing with
+  `NoResponderError`; the README says so.
 
 A record that left a feed's filter and can no longer be fetched at all is now
 removed from `feed.records` without an event (0.1.0 kept it). Records are never

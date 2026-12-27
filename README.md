@@ -195,6 +195,20 @@ version order per record, through the service's message hub. Subscribers may see
 an event twice; feeds discard versions they have already seen. Events for
 different records may arrive in any order.
 
+**Only deliverable changes are saved.** Every hub limits the size of a message,
+and the limit applies to change events and replies as well as requests. A write
+whose change event would exceed it fails with `MessageTooLargeError` before
+anything is saved (the whole operation, for custom operations that change several
+records), so every saved version can be delivered and read back. This matters for
+custom operations and hooks that make a record's data larger than the request
+did. A deletion's event carries the record's data too: if a deletion is refused,
+shrink the data with an update first. A reply that would exceed the limit, such
+as a query matching many large records, comes back as `MessageTooLargeError` at
+once instead of timing out. The limit is the one the transport reports
+(`Transport.max_message_size`): RabbitMQ's `max_message_size` option, NATS's
+server `max_payload`, or the memory hub's `max_payload`; with no limit known,
+nothing is refused early.
+
 This works through a transactional outbox: each change event is stored in the
 same database transaction as the change, and a relay in the service publishes it
 from there and then deletes it. If the hub is down, events wait in the outbox and
@@ -255,6 +269,20 @@ configuration and the password in a secret, with no percent-encoding.
 | `outbox_batch_size` | 100 | The most events published per batch |
 | `idempotency_retention` | 24 h | How long idempotency keys are kept |
 | `idempotency_cleanup_interval` | 600 s | How often expired keys are deleted |
+| `on_event_dropped` | none | Called with a `DroppedEvent` for each event the hub refused when it was published (see below) |
+
+**Dropped events.** The size check above uses the limit the transport reports. If
+the hub's real limit is lower (for example a RabbitMQ broker configured below the
+transport's `max_message_size`), an event can still be refused when it is
+published. It is then logged at ERROR and dropped, so later events keep flowing,
+and feeds pick the change up at their next resync. `on_event_dropped` receives a
+`DroppedEvent` (`record_type`, `record_id`, `version`, `size`, `error`) for each,
+once, in publishing order, so you can count or alert on them. It may be a plain
+function or a coroutine function. It runs in the publisher, so keep it quick or
+hand the work off; an exception it raises is logged and ignored. The write limit
+is read when the service starts: a NATS service that reconnects to a server with a
+different `max_payload` needs a restart to pick it up (replies always use the
+current limit).
 
 Durations are a `timedelta` or a number of seconds. Invalid values raise
 `ValueError` naming the setting. Once started, the service logs one INFO line on
@@ -358,6 +386,8 @@ you retry:
 key = str(uuid4())  # or an id from your own domain; one per logical request
 try:
     task = await tasks.create(data, idempotency_key=key)
+except MessageTooLargeError:
+    raise  # a TransportError too, but retrying can't help
 except (TransportError, RequestInProgressError):  # timeout, hub down, still running
     task = await tasks.create(data, idempotency_key=key)  # never creates a second task
 ```
@@ -387,11 +417,11 @@ one means for retrying:
 | `ConflictError` | Nothing was changed: the record changed since you read it, or the database aborted the change because of a concurrent one (deadlock, serialization failure, uniqueness violation) | Re-read, then retry |
 | `StorageUnavailableError` | The service couldn't reach its database | Retry later. For a write, whether it was saved is unknown |
 | `NoResponderError` | No service is serving the request | Yes, once a service is running |
-| `RequestTimeoutError` | No reply in time | Outcome unknown; check before retrying a write, or retry with the same idempotency key |
+| `RequestTimeoutError` | No reply in time. With RabbitMQ, also what a request sent to a service that is stopping gets: it is already queued for a consumer that is going away, so it waits for the full timeout rather than failing with `NoResponderError` | Outcome unknown; check before retrying a write, or retry with the same idempotency key |
 | `RequestInProgressError` | A request with this idempotency key is still running | Retry later with the same key |
 | `InvalidDataError`, `RejectedError` | The data or the change isn't allowed | Not unchanged |
 | `IdempotencyKeyReusedError` | The key was already used for a different request | No: use a new key per request |
-| `MessageTooLargeError` | The hub refuses a message this large | No |
+| `MessageTooLargeError` | The request, the reply or the change's event would exceed the hub's message size limit. For a refused write nothing was saved; for a custom operation whose *result* is too large, the change was saved but the reply refused | No. It subclasses `TransportError`, so catch it before `TransportError` when retrying |
 | `NotFoundError` | No such record | No |
 
 How feeds behave:
@@ -412,6 +442,10 @@ How feeds behave:
   every 30 seconds), logging each failure at WARNING, until the reload succeeds or
   the feed is closed. Live events keep arriving meanwhile. `feed.resync()` does a
   single reload on demand, and raises if it fails.
+* A feed whose matching records together are too large for one reply can't load
+  them: `open()` raises `MessageTooLargeError`, and a reload after a reconnect logs
+  the error and keeps retrying (live events still arrive) until the records fit
+  again or the feed is closed. Narrow the filter or keep records small.
 * A feed is single-use. Opening it twice, or again after `close()`, raises
   `RuntimeError`; create a new one with `watch()`.
 
@@ -467,7 +501,11 @@ competing-consumer request/reply (`serve` and `request`), and fan-out
 publish/subscribe with single-segment wildcards (`publish` and `subscribe`), with
 ordered delivery to each subscriber. Channels are tuples of segments. Encode them
 with `encode_segment`, which leaves only `[A-Za-z0-9_-%]`. Call
-`_notify_reconnected()` after a reconnect.
+`_notify_reconnected()` after a reconnect. Override the `max_message_size` property
+if the hub limits message sizes, so the service can refuse oversized changes and
+replies early. Wrap `serve` and `subscribe` setup in
+`recordhub.transport.base.complete_setup`, so a caller cancelled part-way leaves no
+subscription behind.
 
 To test a new backend, add it to the fixtures in `tests/conftest.py`; the whole
 suite then runs against it.
@@ -479,7 +517,7 @@ listed in the changelog. `tests/test_public_api.py` checks the lists.
 
 | Module | Names |
 |---|---|
-| `recordhub` | Records and types: `RecordData`, `Record`, `RecordType`, `Status`, `ChangeEvent`, `ChangeType`, `HookContext`, `operation`. Service and client: `RecordHubService`, `RecordEngine`, `RecordClient`, `Feed`. Configuration: `storage_from_url`, `transport_from_url`. Errors: `RecordHubError` and its subclasses `DefinitionError`, `NotFoundError`, `ConflictError`, `InvalidDataError`, `IdempotencyKeyReusedError`, `RejectedError`, `UnknownOperationError`, `StorageUnavailableError`, `RequestInProgressError`, `TransportError`, `NoResponderError`, `RequestTimeoutError`, `MessageTooLargeError`, `MissingExtraError` |
+| `recordhub` | Records and types: `RecordData`, `Record`, `RecordType`, `Status`, `ChangeEvent`, `ChangeType`, `HookContext`, `operation`. Service and client: `RecordHubService`, `RecordEngine`, `RecordClient`, `Feed`, `DroppedEvent`. Configuration: `storage_from_url`, `transport_from_url`. Errors: `RecordHubError` and its subclasses `DefinitionError`, `NotFoundError`, `ConflictError`, `InvalidDataError`, `IdempotencyKeyReusedError`, `RejectedError`, `UnknownOperationError`, `StorageUnavailableError`, `RequestInProgressError`, `TransportError`, `NoResponderError`, `RequestTimeoutError`, `MessageTooLargeError`, `MissingExtraError` |
 | `recordhub.storage` | `Storage`, `StorageTransaction`, `OutboxLease`, `OutboxEntry`, `IdempotencyEntry` (for writing a storage), `MemoryStorage`, `storage_from_url` |
 | `recordhub.transport` | `Transport`, `Subscription`, `encode_segment` (for writing a hub), `MemoryTransport`, `MemoryBroker`, `transport_from_url` |
 | `recordhub.storage.postgres` | `PostgresStorage` (needs `recordhub[postgres]`) |
@@ -571,16 +609,16 @@ instead, pass `create_tables=False` and point Alembic at `storage.metadata`.
 
 ## Status
 
-Version 0.1.1. Verified against live servers (Postgres 16, RabbitMQ 3.13, NATS 2.10)
-on 2026-12-26 with Python 3.13; CI runs the same suite on 3.11 to 3.14 and with the
+Version 0.2.0. Verified against live servers (Postgres 16, RabbitMQ 3.13, NATS 2.10)
+on 2026-12-26 with Python 3.11 and 3.13; CI runs the same suite on 3.11 to 3.14 and with the
 oldest dependency versions `pyproject.toml` allows:
 
 | Component | Tested |
 |---|---|
-| Core, engine, service, client, feeds | Full suite against every backend combination, including feed misuse, idempotent retries, outbox delivery, feed recovery with a lagging consumer and reconnects while a feed opens. Feed recovery with the service down, a randomized recovery check (500 seeded sequences), startup cleanup and outbox failure handling (hub down, repeated publish, too-large events) in memory |
+| Core, engine, service, client, feeds | Full suite against every backend combination, including feed misuse, idempotent retries, outbox delivery, feed recovery with a lagging consumer and reconnects while a feed opens, size limits (oversized changes refused before saving, oversized replies failing at once, dropped-event reports), and lifecycle checks (cancelled opens and starts, stopping with handlers running, closing with requests waiting, a reconnect mid-request, 20 start/stop cycles) with no task, subscription or warning left behind. Feed recovery with the service down, a randomized recovery check (500 seeded sequences), startup cleanup and outbox failure handling (hub down, repeated publish, too-large events) in memory |
 | Outbox and idempotency storage | Contract tests on `MemoryStorage` and `PostgresStorage`. Two service instances on one database: per-record order, leader takeover, concurrent retries across instances |
 | `PostgresStorage` | End-to-end suite with the in-memory hub, RabbitMQ and NATS. Error mapping with real driver errors: every mapped SQLSTATE, a real deadlock, a connection killed mid-transaction, and an unreachable database |
-| `RabbitMQTransport` | End-to-end suite, including `NoResponderError`; broker restarts with an open feed, including the client reconnecting before the service; startup failure closes the connection |
+| `RabbitMQTransport` | End-to-end suite, including `NoResponderError`; broker restarts with an open feed and with a request in flight, including the client reconnecting before the service; startup failure or cancellation closes the connection |
 | `NatsTransport` | Same as RabbitMQ |
 | Loans example (`examples/loans/`) | Its rules, command line, monitor and subscribers against every backend combination, including concurrent payments, closes and rollovers on one loan; the walkthrough run by hand on Postgres with RabbitMQ and with NATS |
 | Configuration | The whole suite builds its storage and hubs with `storage_from_url` / `transport_from_url`. Separate user and password, right and wrong, on Postgres, RabbitMQ and NATS with a login; driver options in the URL; tuning settings' effect and validation; startup line with real servers; the README example, run from environment variables |
@@ -595,9 +633,17 @@ fail.
 
 ## Known limitations
 
-* **An event too large for the hub is logged and skipped**, so it doesn't block
-  later events. The record's version is still in the database; feeds pick it up
-  when they next resync.
+* **Changes and replies are limited by the hub's message size.** Oversized
+  changes are refused before they are saved and oversized replies fail at once
+  (see "Only deliverable changes are saved"). A query whose matching records
+  together exceed the limit fails, even when each record fits; there is no paging
+  yet. An event refused when published despite the check (the hub's real limit
+  is lower than the transport reports) is logged, reported to `on_event_dropped`
+  and skipped; feeds pick the change up when they next resync.
+* **With RabbitMQ, a request to a service that is stopping times out** (the full
+  client timeout, `RequestTimeoutError`) instead of failing with
+  `NoResponderError`: the request is already queued for the consumer that is going
+  away.
 * **Publishing is spread by record type, not within one.** One instance publishes
   all events of a record type, which keeps them in order but limits throughput
   per type to one relay.

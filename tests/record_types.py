@@ -28,6 +28,15 @@ class ArchiveParams(BaseModel):
     id: UUID
 
 
+class PadItem(BaseModel):
+    id: UUID
+    size: int
+
+
+class PadParams(BaseModel):
+    items: list[PadItem]
+
+
 class TakeParams(BaseModel):
     id: UUID
     quantity: int
@@ -123,6 +132,16 @@ class ItemType(RecordType[ItemData]):
     @op(params=ArchiveParams, result=Record[ItemData])
     async def archive(self, params: ArchiveParams, ctx: HookContext) -> Record[ItemData]:
         return await ctx.update(self, params.id, status="archived")
+
+    @op(params=PadParams, result=list[Record[ItemData]])
+    async def pad(self, params: PadParams, ctx: HookContext) -> list[Record[ItemData]]:
+        """Set each item's note to ``size`` characters: a small request, a large record."""
+        updated = []
+        for item in params.items:
+            current = await ctx.get(self, item.id)
+            data = current.data.model_copy(update={"note": "x" * item.size})
+            updated.append(await ctx.update(self, item.id, data, expected_version=current.version))
+        return updated
 
 
 class MovableType(RecordType[ItemData]):
