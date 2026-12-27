@@ -43,6 +43,7 @@ from recordhub.transport.base import (
     RequestHandler,
     Subscription,
     Transport,
+    complete_setup,
     encode_segment,
 )
 
@@ -55,6 +56,7 @@ try:
         AbstractQueue,
         AbstractRobustConnection,
     )
+    from aio_pika.connection import make_url
     from aio_pika.exceptions import DeliveryError, PublishError
     from aiormq.exceptions import AMQPError, ChannelInvalidStateError
 except ImportError:
@@ -122,6 +124,10 @@ class RabbitMQTransport(Transport):
         self._subscriptions: set[_RabbitSubscription] = set()
         self._background: set[asyncio.Task[None]] = set()
 
+    @property
+    def max_message_size(self) -> int | None:
+        return self._max_message_size
+
     def describe(self) -> str:
         parts = urlsplit(self._url)
         host = parts.netloc.rpartition("@")[2]
@@ -134,13 +140,14 @@ class RabbitMQTransport(Transport):
         """Connect, raising ``TransportError`` if RabbitMQ can't be reached or refuses the login."""
         if self._connection is not None:
             return
+        # What aio_pika.connect_robust does, in two steps: holding the connection
+        # before it connects lets a cancelled or failed connect close it below.
+        connection = aio_pika.RobustConnection(
+            make_url(self._url),
+            client_properties={"connection_name": self._connection_name},
+        )
         try:
-            connection = await aio_pika.connect_robust(
-                self._url, client_properties={"connection_name": self._connection_name}
-            )
-        except (*_CONNECTION_ERRORS, OSError) as exc:
-            raise TransportError(f"RabbitMQ is unavailable: {exc}") from exc
-        try:
+            await connection.connect()
             connection.reconnect_callbacks.add(self._on_reconnect)
             channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
             await channel.set_qos(prefetch_count=self._prefetch)
@@ -196,6 +203,9 @@ class RabbitMQTransport(Transport):
             future.set_result(message.body)
 
     async def serve(self, channel: Topic, handler: RequestHandler) -> Subscription:
+        return await complete_setup(self._serve(channel, handler))
+
+    async def _serve(self, channel: Topic, handler: RequestHandler) -> Subscription:
         amqp = self._require_channel()
         queue = await amqp.declare_queue(
             _name(channel), arguments={"x-expires": self._rpc_queue_expires_ms}
@@ -280,16 +290,23 @@ class RabbitMQTransport(Transport):
             raise TransportError(f"RabbitMQ is unavailable: {exc}") from exc
 
     async def subscribe(self, pattern: Pattern, handler: MessageHandler) -> Subscription:
+        return await complete_setup(self._subscribe(pattern, handler))
+
+    async def _subscribe(self, pattern: Pattern, handler: MessageHandler) -> Subscription:
         amqp = self._require_channel()
         assert self._exchange is not None
         queue = await amqp.declare_queue(
             f"recordhub.sub.{uuid.uuid4().hex}", exclusive=True, auto_delete=True
         )
         await queue.bind(self._exchange, routing_key=_name(pattern))
+        # Start consuming here, inside the setup, not in the pump task: cancelling
+        # a task in the middle of an AMQP call closes the whole channel.
+        messages = queue.iterator()
+        await messages.consume()
 
         async def pump() -> None:
             # One message at a time keeps per-subscriber ordering.
-            async with queue.iterator() as messages:
+            async with messages:
                 async for message in messages:
                     async with message.process(requeue=False, ignore_processed=True):
                         try:

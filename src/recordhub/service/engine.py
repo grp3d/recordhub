@@ -30,6 +30,7 @@ from recordhub.errors import (
     ConflictError,
     IdempotencyKeyReusedError,
     InvalidDataError,
+    MessageTooLargeError,
     NotFoundError,
     RecordHubError,
     RejectedError,
@@ -88,6 +89,12 @@ class RecordEngine:
         """How long a stored idempotency key protects retries."""
         self.outbox_written: Callable[[], None] | None = None
         """Called after a commit that wrote outbox entries (the service's relay nudge)."""
+        self.max_event_size: int | None = None
+        """Refuse a change whose event is larger than this many bytes (the hub's limit).
+
+        ``RecordHubService`` sets it from its transport when it starts; ``None``
+        means no limit is known and nothing is refused for size.
+        """
         self._types: dict[str, RecordType[Any]] = {}
         for item in record_types:
             instance = item() if isinstance(item, type) else item
@@ -359,6 +366,13 @@ class UnitOfWork(HookContext):
         previous_keys: dict[str, str] | None = None,
     ) -> None:
         event = record_type.event_model()(change=change, record=record, previous_keys=previous_keys)
+        payload = event.model_dump_json().encode()
+        limit = self._engine.max_event_size
+        if limit is not None and len(payload) > limit:
+            raise MessageTooLargeError(
+                f"change event of {len(payload)} bytes for {record_type.name} {record.id} "
+                f"v{record.version} exceeds the hub's message size limit of {limit} bytes"
+            )
         await self._tx.add_outbox(
             OutboxEntry(
                 seq=None,
@@ -371,7 +385,7 @@ class UnitOfWork(HookContext):
                     if previous_keys is not None
                     else None
                 ),
-                payload=event.model_dump_json().encode(),
+                payload=payload,
             )
         )
         self.events.append((record_type, event))

@@ -31,9 +31,14 @@ from recordhub.core.protocol import (
     UpdateParams,
 )
 from recordhub.core.record_type import RecordType
-from recordhub.errors import InvalidDataError, RecordHubError, UnknownOperationError
+from recordhub.errors import (
+    InvalidDataError,
+    MessageTooLargeError,
+    RecordHubError,
+    UnknownOperationError,
+)
 from recordhub.service.engine import RecordEngine
-from recordhub.service.relay import OutboxRelay
+from recordhub.service.relay import DroppedEventCallback, OutboxRelay
 from recordhub.storage.base import Storage
 from recordhub.transport.base import Transport
 
@@ -111,6 +116,7 @@ class RecordHubService:
         outbox_claim_interval: timedelta | float = OutboxRelay.CLAIM_INTERVAL,
         outbox_batch_size: int = 100,
         idempotency_cleanup_interval: timedelta | float = 600.0,
+        on_event_dropped: DroppedEventCallback | None = None,
     ) -> None:
         if not prefix:
             raise ValueError("prefix must not be empty")
@@ -137,6 +143,7 @@ class RecordHubService:
             poll_interval=self._settings["outbox_poll_interval"],
             claim_interval=self._settings["outbox_claim_interval"],
             batch_size=int(self._settings["outbox_batch_size"]),
+            on_dropped=on_event_dropped,
         )
         self.engine.outbox_written = self.relay.nudge
         self._manage = manage_connections
@@ -157,6 +164,9 @@ class RecordHubService:
             if self._manage:
                 await self.transport.connect()
                 stack.push_async_callback(_release, self.transport.close, "transport")
+            # Changes whose event the hub would refuse are refused before they are saved.
+            self.engine.max_event_size = self.transport.max_message_size
+            stack.callback(setattr, self.engine, "max_event_size", None)
             for rt in self.engine.record_types:
                 for op in [*BUILTIN_PARAMS, *rt.operations]:
                     channel = request_channel(self.prefix, rt.name, op)
@@ -251,7 +261,23 @@ class RecordHubService:
             reply = ReplyEnvelope(
                 ok=False, error=ErrorInfo(code=RecordHubError.code, message="internal error")
             )
-        return reply.model_dump_json().encode()
+        encoded = reply.model_dump_json().encode()
+        limit = self.transport.max_message_size
+        if limit is not None and len(encoded) > limit:
+            log.warning(
+                "%s.%s: reply of %d bytes exceeds the hub's limit of %d bytes; sending an error",
+                record_type.name,
+                operation,
+                len(encoded),
+                limit,
+            )
+            message = (
+                f"reply of {len(encoded)} bytes exceeds the hub's message size limit of "
+                f"{limit} bytes"
+            )
+            error = ErrorInfo(code=MessageTooLargeError.code, message=message)
+            encoded = ReplyEnvelope(ok=False, error=error).model_dump_json().encode()
+        return encoded
 
     async def _dispatch(self, rt: RecordType[Any], operation: str, request: RequestEnvelope) -> Any:
         engine = self.engine

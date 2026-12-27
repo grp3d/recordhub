@@ -12,18 +12,25 @@ again. Feeds discard versions they have already seen.
 * A transport failure stops the batch at that entry; the relay backs off and
   retries from there, so a record's versions keep their order.
 * A message the hub refuses by size (``MessageTooLargeError``) can never be
-  published; it is logged and dropped, so later events keep flowing. The record's
-  version stays in the database, and feeds pick it up when they resync.
+  published; it is logged and dropped, so later events keep flowing. Each
+  destination is tried on its own, and the drop is reported once to the
+  ``on_dropped`` callback, if any. The record's version stays in the database,
+  and feeds pick it up when they resync. (The service refuses changes whose event
+  is over the hub's limit before saving them, so this happens only when the hub's
+  real limit is lower than the one the transport reports.)
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import random
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from recordhub.core.channels import change_topic
 from recordhub.core.record_type import RecordType
@@ -32,6 +39,22 @@ from recordhub.storage.base import OutboxEntry, OutboxLease, Storage
 from recordhub.transport.base import Transport
 
 log = logging.getLogger("recordhub.relay")
+
+
+@dataclass(frozen=True)
+class DroppedEvent:
+    """A change event the hub refused by size when it was published, so it was dropped."""
+
+    record_type: str
+    record_id: UUID
+    version: int
+    size: int
+    """The event's size in bytes."""
+    error: str
+    """The hub's refusal."""
+
+
+DroppedEventCallback = Callable[[DroppedEvent], Awaitable[None] | None]
 
 
 class OutboxRelay:
@@ -54,6 +77,7 @@ class OutboxRelay:
         poll_interval: float = POLL_INTERVAL,
         claim_interval: float = CLAIM_INTERVAL,
         batch_size: int = 100,
+        on_dropped: DroppedEventCallback | None = None,
     ) -> None:
         self._storage = storage
         self._transport = transport
@@ -62,6 +86,7 @@ class OutboxRelay:
         self._poll_interval = poll_interval
         self._claim_interval = claim_interval
         self._batch_size = batch_size
+        self._on_dropped = on_dropped
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -143,27 +168,51 @@ class OutboxRelay:
         for entry in entries:
             assert entry.seq is not None
             try:
-                await self._send(entry)
-            except MessageTooLargeError as exc:
+                refused = await self._send(entry)
+            except TransportError as exc:
+                return done, f"publish failed: {exc}"
+            if refused is not None:
                 log.error(
                     "dropping %s %s v%d: event too large for the hub (%s)",
                     entry.record_type,
                     entry.record_id,
                     entry.version,
-                    exc,
+                    refused,
                 )
-            except TransportError as exc:
-                return done, f"publish failed: {exc}"
+                await self._report(entry, refused)
             done.append(entry.seq)
         return done, None
 
-    async def _send(self, entry: OutboxEntry) -> None:
-        topic = change_topic(self._prefix, entry.record_type, entry.keys)
-        await self._transport.publish(topic, entry.payload)
+    async def _send(self, entry: OutboxEntry) -> MessageTooLargeError | None:
+        """Publish to every destination; return the size refusal, if any destination refused."""
+        topics = [change_topic(self._prefix, entry.record_type, entry.keys)]
         if entry.previous_keys is not None:
             # Subscribers of the old key values need to see the record leave.
-            old = change_topic(self._prefix, entry.record_type, entry.previous_keys)
-            await self._transport.publish(old, entry.payload)
+            topics.append(change_topic(self._prefix, entry.record_type, entry.previous_keys))
+        refused: MessageTooLargeError | None = None
+        for topic in topics:
+            try:
+                await self._transport.publish(topic, entry.payload)
+            except MessageTooLargeError as exc:
+                refused = exc
+        return refused
+
+    async def _report(self, entry: OutboxEntry, error: MessageTooLargeError) -> None:
+        if self._on_dropped is None:
+            return
+        report = DroppedEvent(
+            record_type=entry.record_type,
+            record_id=entry.record_id,
+            version=entry.version,
+            size=len(entry.payload),
+            error=str(error),
+        )
+        try:
+            result = self._on_dropped(report)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("on_event_dropped callback failed")
 
 
 class _Retry(Exception):

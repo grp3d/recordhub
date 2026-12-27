@@ -16,6 +16,7 @@ before they are sent.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -34,6 +35,7 @@ from recordhub.transport.base import (
     RequestHandler,
     Subscription,
     Transport,
+    complete_setup,
     encode_segment,
 )
 
@@ -41,6 +43,7 @@ try:
     import nats
     from nats.aio.client import Client
     from nats.aio.msg import Msg
+    from nats.errors import Error as NatsError
     from nats.errors import MaxPayloadError, NoRespondersError
     from nats.errors import TimeoutError as NatsTimeoutError
 except ImportError:
@@ -111,6 +114,13 @@ class NatsTransport(Transport):
         self._nc: Client | None = None
         self._subscriptions: set[_NatsSubscription] = set()
         self._handler_tasks: set[asyncio.Task[None]] = set()
+        # Requests waiting for a reply; closing the transport ends them.
+        self._waiting: set[asyncio.Future[None]] = set()
+
+    @property
+    def max_message_size(self) -> int | None:
+        """The server's ``max_payload``, known once connected."""
+        return self._nc.max_payload if self._nc is not None else None
 
     def describe(self) -> str:
         servers = [self._servers] if isinstance(self._servers, str) else self._servers
@@ -169,6 +179,9 @@ class NatsTransport(Transport):
         self._nc = nc
 
     async def close(self) -> None:
+        for waiter in list(self._waiting):
+            if not waiter.done():
+                waiter.set_result(None)
         for sub in list(self._subscriptions):
             await sub.cancel()
         for task in list(self._handler_tasks):
@@ -183,6 +196,9 @@ class NatsTransport(Transport):
         return self._nc
 
     async def serve(self, channel: Topic, handler: RequestHandler) -> Subscription:
+        return await complete_setup(self._serve(channel, handler))
+
+    async def _serve(self, channel: Topic, handler: RequestHandler) -> Subscription:
         nc = self._require()
 
         async def respond(msg: Msg) -> None:
@@ -219,14 +235,30 @@ class NatsTransport(Transport):
     async def request(self, channel: Topic, payload: bytes, *, timeout: float) -> bytes:
         subject = _subject(channel)
         nc = self._checked(payload)
+        closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiting.add(closed)
+        call = asyncio.ensure_future(nc.request(subject, payload, timeout=timeout))
         try:
-            msg = await nc.request(subject, payload, timeout=timeout)
+            waiting: set[asyncio.Future[Any]] = {call, closed}
+            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            self._waiting.discard(closed)
+            if not call.done():
+                call.cancel()
+                with contextlib.suppress(BaseException):
+                    await call
+        if not call.done() or call.cancelled():
+            raise TransportError("transport closed")
+        try:
+            msg = call.result()
         except MaxPayloadError:
             raise MessageTooLargeError("message exceeds NATS max_payload") from None
         except NoRespondersError:
             raise NoResponderError(f"no service is serving {subject}") from None
         except NatsTimeoutError:
             raise RequestTimeoutError(f"no reply on {subject} within {timeout}s") from None
+        except NatsError as exc:
+            raise TransportError(f"NATS request failed: {exc}") from exc
         return bytes(msg.data)
 
     async def publish(self, topic: Topic, payload: bytes) -> None:
@@ -237,6 +269,9 @@ class NatsTransport(Transport):
             raise MessageTooLargeError("message exceeds NATS max_payload") from None
 
     async def subscribe(self, pattern: Pattern, handler: MessageHandler) -> Subscription:
+        return await complete_setup(self._subscribe(pattern, handler))
+
+    async def _subscribe(self, pattern: Pattern, handler: MessageHandler) -> Subscription:
         async def on_message(msg: Msg) -> None:
             try:
                 await handler(msg.data)

@@ -17,6 +17,8 @@ service's startup line. It must never include a password.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
@@ -32,6 +34,24 @@ MessageHandler = Callable[[bytes], Awaitable[None]]
 ReconnectListener = Callable[[], Awaitable[None]]
 
 _SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+async def complete_setup(setup: Awaitable[Subscription]) -> Subscription:
+    """Await a subscription's setup; if the caller is cancelled, finish it, then undo it.
+
+    Cancelling a hub call half-way can leave the hub with a subscription the
+    caller never receives (or, on RabbitMQ, a channel in a bad state that its
+    automatic recovery then restores). Transports wrap ``serve`` and
+    ``subscribe`` setup in this so a cancelled caller leaves nothing behind.
+    """
+    task = asyncio.ensure_future(setup)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            subscription = await task
+            await subscription.cancel()
+        raise
 
 
 def encode_segment(segment: str) -> str:
@@ -79,6 +99,15 @@ class Transport(ABC):
         password; mask user names.
         """
         return type(self).__name__
+
+    @property
+    def max_message_size(self) -> int | None:
+        """The largest message this connection accepts, in bytes, or ``None`` if unknown.
+
+        The service refuses changes and replies larger than this. Optional to
+        override; the default is ``None`` (no limit known, nothing refused early).
+        """
+        return None
 
     @abstractmethod
     async def serve(self, channel: Topic, handler: RequestHandler) -> Subscription:

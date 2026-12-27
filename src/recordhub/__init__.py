@@ -55,7 +55,7 @@ from recordhub.errors import (
     TransportError,
     UnknownOperationError,
 )
-from recordhub.service import RecordEngine, RecordHubService
+from recordhub.service import DroppedEvent, RecordEngine, RecordHubService
 from recordhub.storage.url import storage_from_url
 from recordhub.transport.url import transport_from_url
 
@@ -64,6 +64,7 @@ __all__ = [
     "ChangeType",
     "ConflictError",
     "DefinitionError",
+    "DroppedEvent",
     "Feed",
     "HookContext",
     "IdempotencyKeyReusedError",

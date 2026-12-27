@@ -28,6 +28,7 @@ PUBLIC: dict[str, set[str]] = {
         "Status",
         "operation",
         # service and client
+        "DroppedEvent",
         "Feed",
         "RecordClient",
         "RecordEngine",

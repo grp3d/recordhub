@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Collection
@@ -15,6 +14,7 @@ from pydantic import BaseModel
 
 from recordhub import (
     HookContext,
+    MessageTooLargeError,
     RecordClient,
     RecordData,
     RecordHubService,
@@ -286,26 +286,24 @@ async def test_outbox_is_empty_once_events_are_delivered(hub: Hub) -> None:
     await wait_until_outbox_empty(hub.service.engine.storage)
 
 
-async def test_too_large_event_is_logged_and_skipped(
-    rig: Rig, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An event the hub refuses by size doesn't block later events."""
+async def test_too_large_change_is_refused_and_later_ones_flow(rig: Rig) -> None:
+    """A change whose event the hub would refuse is not saved; later changes go through."""
     transport = MemoryTransport(rig.broker, max_payload=4000)
     await rig.start_service(transport, record_types=[BlobType()])
     client = await rig.client(BlobType)
     async with client.watch(owner="alice") as feed:
-        with caplog.at_level(logging.ERROR, logger="recordhub"):
-            big_id = await client.call("make", {"owner": "alice", "size": 10_000})
-            small_id = await client.call("make", {"owner": "alice", "size": 10})
-            event = await feed.next(5)
+        with pytest.raises(MessageTooLargeError):
+            await client.call("make", {"owner": "alice", "size": 10_000})
+        small_id = await client.call("make", {"owner": "alice", "size": 10})
+        event = await feed.next(5)
         assert str(event.record.id) == small_id
-    assert any(big_id in r.getMessage() and "too large" in r.getMessage() for r in caplog.records)
+    assert len(await client.query(owner="alice")) == 1
     await wait_until_outbox_empty(rig.storage)
 
 
 @pytest.mark.skipif(not NATS_URL, reason="test server URL not set")
-async def test_oversized_event_is_skipped_on_nats(caplog: pytest.LogCaptureFixture) -> None:
-    """Against a real hub: NATS refuses messages over its max_payload (1 MB)."""
+async def test_oversized_change_is_refused_on_nats() -> None:
+    """Against a real hub: changes over NATS's max_payload (1 MB) are refused."""
     from recordhub.transport.nats import NatsTransport
 
     assert NATS_URL
@@ -323,12 +321,11 @@ async def test_oversized_event_is_skipped_on_nats(caplog: pytest.LogCaptureFixtu
     try:
         client = RecordClient(client_transport, BlobType, actor="tester", prefix=prefix)
         async with client.watch(owner="alice") as feed:
-            with caplog.at_level(logging.ERROR, logger="recordhub"):
-                big_id = await client.call("make", {"owner": "alice", "size": 1_200_000})
-                small_id = await client.call("make", {"owner": "alice", "size": 10})
-                event = await feed.next(5)
+            with pytest.raises(MessageTooLargeError):
+                await client.call("make", {"owner": "alice", "size": 1_200_000})
+            small_id = await client.call("make", {"owner": "alice", "size": 10})
+            event = await feed.next(5)
             assert str(event.record.id) == small_id
-        assert any(big_id in r.getMessage() for r in caplog.records)
     finally:
         await client_transport.close()
         await service.stop()
