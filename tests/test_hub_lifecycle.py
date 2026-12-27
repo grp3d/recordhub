@@ -136,6 +136,36 @@ async def test_cancelled_feed_open_leaves_nothing(hub: Hub) -> None:
     assert all(feed._queue.empty() for feed in cancelled)
 
 
+async def test_subscription_cancelled_right_after_subscribing(hub: Hub) -> None:
+    # A subscription cancelled as soon as subscribe() returns (a feed whose open()
+    # is cancelled just after subscribing) must leave the connection usable.
+    client = await hub.client()
+    transport = client.transport
+    topic = ("lifecycle", "probe")
+    for yields in range(8):
+        sub = await transport.subscribe(topic, _ignore)
+        for _ in range(yields):
+            await asyncio.sleep(0)
+        await sub.cancel()
+    received: asyncio.Queue[bytes] = asyncio.Queue()
+    sub = await transport.subscribe(topic, _put_into(received))
+    await transport.publish(topic, b"still working")
+    assert await asyncio.wait_for(received.get(), 5) == b"still working"
+    await sub.cancel()
+    assert registrations(transport) == (0, 0)
+
+
+async def _ignore(_: bytes) -> None:
+    return None
+
+
+def _put_into(queue: asyncio.Queue[bytes]) -> Any:
+    async def put(payload: bytes) -> None:
+        queue.put_nowait(payload)
+
+    return put
+
+
 async def test_cancelled_service_start_releases_everything(hub: Hub) -> None:
     outcomes = []
     for delay in DELAYS:

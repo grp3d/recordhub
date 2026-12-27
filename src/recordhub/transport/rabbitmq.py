@@ -299,10 +299,14 @@ class RabbitMQTransport(Transport):
             f"recordhub.sub.{uuid.uuid4().hex}", exclusive=True, auto_delete=True
         )
         await queue.bind(self._exchange, routing_key=_name(pattern))
+        # Start consuming here, inside the setup, not in the pump task: cancelling
+        # a task in the middle of an AMQP call closes the whole channel.
+        messages = queue.iterator()
+        await messages.consume()
 
         async def pump() -> None:
             # One message at a time keeps per-subscriber ordering.
-            async with queue.iterator() as messages:
+            async with messages:
                 async for message in messages:
                     async with message.process(requeue=False, ignore_processed=True):
                         try:
